@@ -80,7 +80,8 @@
   }
 
   async function saveSpoolmanSettingsFromForm() {
-    if (!window.electron?.saveSetting) return;
+    // Settings are admin-only in Server Mode; the form is also pre-filled with masked secrets for other roles.
+    if (!window.electron?.saveSetting || (window.currentUserRole || 'admin') !== 'admin') return { url: '', token: '' };
     const url = document.getElementById('spoolman-url')?.value?.trim() || '';
     const token = document.getElementById('spoolman-api-token')?.value?.trim() || '';
     await window.electron.saveSetting('spoolmanUrl', url);

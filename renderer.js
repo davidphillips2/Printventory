@@ -6823,7 +6823,64 @@ async function checkTermsOfService() {
 }
 
 // Function to create menu dropdown for server mode
+// Minimum role for server menu items (Server Mode accounts). Items without an entry are available to every role.
+const SERVER_MENU_ITEM_ROLES = {
+  'Scan Directory': ['editor', 'admin'],
+  'De-Dup': ['editor', 'admin'],
+  'Organize Library': ['admin'],
+  'Browser Extension': ['admin'],
+  'MCP Server': ['admin'],
+  'Metadata Manager': ['editor', 'admin'],
+  'Clear New Flag': ['editor', 'admin'],
+  'Regenerate Thumbnails': ['editor', 'admin'],
+  'Generate Missing Thumbnails': ['editor', 'admin'],
+  'Purge Models': ['admin'],
+  'Backup/Restore': ['admin'],
+  'Restart Server': ['admin'],
+  'AI Config': ['admin'],
+  'File Type': ['admin'],
+  'Performance': ['admin'],
+  'Slicer': ['admin'],
+  'STL Home': ['admin'],
+  'System Report': ['admin'],
+  'Send Logs': ['admin']
+};
+
+function tagMenuRoles(items) {
+  return items.map((item) => (
+    item && item.label !== '---' && SERVER_MENU_ITEM_ROLES[item.label]
+      ? { ...item, roles: SERVER_MENU_ITEM_ROLES[item.label] }
+      : item
+  ));
+}
+
+function menuItemAllowedForRole(item) {
+  if (!item || !item.roles || !item.roles.length) return true;
+  return item.roles.includes(window.currentUserRole || 'admin');
+}
+
+/** Viewers are read-only: skip client-side work that writes (thumbnail generation). */
+function canEditContent() {
+  return (window.currentUserRole || 'admin') !== 'viewer';
+}
+
 function createMenuDropdown(label, items) {
+  // Drop items the current role may not use, then tidy the separators they leave behind.
+  const visible = [];
+  for (const item of items || []) {
+    if (!menuItemAllowedForRole(item)) continue;
+    if (item.label === '---') {
+      if (visible.length && visible[visible.length - 1].label !== '---') visible.push(item);
+    } else if (item.submenu && item.submenu.length) {
+      const submenu = item.submenu.filter(menuItemAllowedForRole);
+      if (submenu.length) visible.push({ ...item, submenu });
+    } else {
+      visible.push(item);
+    }
+  }
+  while (visible.length && visible[visible.length - 1].label === '---') visible.pop();
+  if (!visible.length) return null; // nothing in this menu for the current role
+
   const menuContainer = document.createElement('div');
   menuContainer.className = 'server-menu-group';
 
@@ -6836,7 +6893,7 @@ function createMenuDropdown(label, items) {
   dropdown.className = 'server-menu-dropdown';
   dropdown.style.display = 'none';
 
-  items.forEach(item => {
+  visible.forEach(item => {
     if (item.label === '---') {
       const separator = document.createElement('div');
       separator.className = 'server-menu-separator';
@@ -8155,12 +8212,18 @@ async function sendServerModeSupportLogs() {
 // Function to create server mode menu bar
 async function createServerMenuBar() {
   const serverMode = await window.electron.isServerMode().catch(() => false);
+  // This can run from a startup path that finishes before the primary init sets the role;
+  // resolve it here so per-role menu filtering sees the real value.
+  if (!window.currentUserRole && typeof window.electron.authMe === 'function') {
+    const me = await window.electron.authMe().catch(() => null);
+    if (me && me.mode === 'server' && me.role) window.currentUserRole = me.role;
+  }
   const menuBar = document.createElement('div');
   menuBar.id = 'server-menu-bar';
   menuBar.className = 'server-menu-bar';
   
   // Tools menu
-  const toolsMenu = createMenuDropdown('Tools', [
+  const toolsMenu = createMenuDropdown('Tools', tagMenuRoles([
     { label: 'Scan Directory', action: () => document.getElementById('scan-directory-button')?.click() },
     { label: 'View Entire Library', action: () => document.getElementById('view-library-button')?.click() },
     { label: '---', action: null },
@@ -8321,7 +8384,7 @@ async function createServerMenuBar() {
         alert('Failed to restart server: ' + (error.message || 'Unknown error'));
       }
     }}
-  ]);
+  ]));
   
   // Settings menu
   const settingsMenuItems = [
@@ -8353,10 +8416,10 @@ async function createServerMenuBar() {
       window.electron.send('open-theme-settings');
     }}
   ];
-  const settingsMenu = createMenuDropdown('Settings', settingsMenuItems);
+  const settingsMenu = createMenuDropdown('Settings', tagMenuRoles(settingsMenuItems));
   
   // Help menu - Quick Start Guide opens multi-page quickstart-guide, not guide-dialog
-  const helpMenu = createMenuDropdown('Help', [
+  const helpMenu = createMenuDropdown('Help', tagMenuRoles([
     { label: 'Quick Start Guide', action: () => {
       if (typeof window.showGuide === 'function') {
         Promise.resolve(window.showGuide()).catch((err) => console.error('Quick Start Guide failed:', err));
@@ -8412,11 +8475,22 @@ async function createServerMenuBar() {
       window.electron.openExternal('https://github.com/TechJeeper/Printventory?tab=readme-ov-file#server-mode');
     }},
     { label: 'Send Logs', action: () => { sendServerModeSupportLogs(); } }
-  ]);
+  ]));
   
-  menuBar.appendChild(toolsMenu);
-  menuBar.appendChild(settingsMenu);
-  menuBar.appendChild(helpMenu);
+  // Account menu (right side): the signed-in user, password, user management, sign out.
+  const me = typeof window.electron.currentUser === 'function' ? window.electron.currentUser() : null;
+  const accountMenu = createMenuDropdown(me && me.user ? me.user.username : 'Account', tagMenuRoles([
+    { label: 'Change Password', action: () => window.openChangePasswordDialog?.() },
+    { label: 'Users & Access', action: () => window.openUsersDialog?.() },
+    { label: '---', action: null },
+    { label: 'Sign Out', action: () => window.electron.logOut?.() }
+  ].map((item) => (item.label === 'Users & Access' ? { ...item, roles: ['admin'] } : item))));
+  if (accountMenu) accountMenu.classList.add('server-menu-account');
+
+  if (toolsMenu) menuBar.appendChild(toolsMenu);
+  if (settingsMenu) menuBar.appendChild(settingsMenu);
+  if (helpMenu) menuBar.appendChild(helpMenu);
+  if (accountMenu) menuBar.appendChild(accountMenu);
 
   document.body.insertBefore(menuBar, document.body.firstChild);
   document.body.classList.add('server-mode');
@@ -8543,11 +8617,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   await loadListViewColumnStateFromStore();
 
   // Docker/Server: parallelize initial round-trips to reduce startup lag
-  const [serverMode, hasRunBeforeVal, savedView] = await Promise.all([
+  const [serverMode, hasRunBeforeVal, savedView, authMeResult] = await Promise.all([
     window.electron.isServerMode().catch(() => false),
     window.electron.getSetting('hasRunBefore'),
-    window.electron.getSetting('gridView')
+    window.electron.getSetting('gridView'),
+    (typeof window.electron.authMe === 'function' ? window.electron.authMe() : Promise.resolve(null)).catch(() => null)
   ]);
+
+  // Accounts (Server Mode). Desktop has no login and is always admin.
+  const authRole = authMeResult && authMeResult.mode === 'server' && authMeResult.role ? authMeResult.role : 'admin';
+  window.currentUser = authMeResult && authMeResult.mode === 'server'
+    ? { mode: 'server', role: authRole, username: (authMeResult.user && authMeResult.user.username) || '', user: authMeResult.user }
+    : { mode: 'desktop', role: 'admin', username: '', user: null };
+  window.currentUserRole = authRole;
+  document.body.dataset.role = authRole;
+  if (typeof window.applyRoleUi === 'function') {
+    try { window.applyRoleUi(authRole); } catch (roleError) { console.error('applyRoleUi failed:', roleError); }
+  }
 
   // After bridge is ready: show "Scan STL Home" when STL Home is set (Docker/server may set via env)
   if (typeof window.updateScanStlHomeButtonVisibility === 'function') {
@@ -15431,6 +15517,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Add function for generating thumbnails for multiple models
   async function generateThumbnailsForModels(models, options = {}) {
+    // Viewers cannot save thumbnails; an admin/editor session or the server job fills them in.
+    if (!canEditContent()) return;
     const headless = !!options.headless;
     const cancelRef = options.cancelRef || null;
     const skipHash = !!options.skipHash;
@@ -21074,6 +21162,7 @@ async function renderFilteredFiles(files) {
 
 // Add a separate function for generating thumbnails
 async function generateThumbnail(file, options = {}) {
+  if (!canEditContent()) return null;
   const skipHash = !!(options && options.skipHash);
   try {
     const filePath = (typeof file === 'string') ? file : file.filePath;

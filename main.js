@@ -68,6 +68,9 @@ const printQueue = require('./print-queue');
 const gcodeIndex = require('./gcode-index');
 const filamentCost = require('./filament-cost');
 const maintenanceNotify = require('./maintenance-notify');
+const users = require('./users');
+const permissions = require('./permissions');
+const { createAuth, isSameOrigin } = require('./auth');
 const metadataUndoStack = createUndoStack({ max: 40 });
 
 // macOS: Chromium can refuse WebGL for blocklisted GPUs or strict context options.
@@ -193,6 +196,16 @@ function jsonStringifyForWs(payload) {
     }
     return value;
   });
+}
+
+/** Error reply for a WebSocket IPC call. Handlers mark permission failures with error.code. */
+function wsErrorPayload(id, error) {
+  const code = error && error.code === 'FORBIDDEN' ? 'FORBIDDEN' : 'ERROR';
+  if (code === 'FORBIDDEN') {
+    // Permission denials are expected for limited roles; keep them out of the error log.
+    console.warn(`[WebSocket] Refused: ${error.message}`);
+  }
+  return { id, type: 'error', error: (error && error.message) || String(error), code };
 }
 const JSZip = require('jszip');
 const {
@@ -405,9 +418,67 @@ let wss = null; // WebSocket server
 let wsClients = null; // WebSocket clients Set
 let letsEncryptRenewInFlight = false;
 
+// Server Mode auth. Built once the database is open and rebuilt if the database
+// is reopened (restore/repair), since the module holds a connection reference.
+let serverAuth = null;
+let serverAuthDb = null;
+function getServerAuth() {
+  if (!serverAuth || serverAuthDb !== db) {
+    serverAuth = createAuth({
+      db,
+      getSetting: (key) => getSettingValueOr(key, null),
+      setSetting: (key, value) => persistSetting(key, value),
+      log: console
+    });
+    serverAuthDb = db;
+  }
+  return serverAuth;
+}
+
+// When a session or user is revoked, drop the WebSocket connections using it so
+// the client re-authenticates instead of keeping its old role.
+users.onRevocation(({ userId, sessionHash, exceptTokenHash }) => {
+  if (!wsClients) return;
+  for (const client of wsClients) {
+    const auth = client.auth;
+    if (!auth || !auth.sessionId) continue;
+    const matches = sessionHash
+      ? auth.sessionId === sessionHash
+      : auth.userId === userId && auth.sessionId !== exceptTokenHash;
+    if (matches) {
+      try { client.close(4403, 'session-revoked'); } catch (_) { /* ignore */ }
+    }
+  }
+});
+
 // Store pending context menu actions for server mode (browser access)
 const pendingContextMenus = new Map();
 let contextMenuRequestIdCounter = 0;
+
+/**
+ * Minimum role for a context-menu item in Server Mode (by label). Anything not
+ * listed needs the editor role; the admin set covers host/filesystem actions.
+ */
+const CONTEXT_MENU_VIEWER_LABELS = new Set(['Preview', 'Download', 'Find Similar…', 'Open in Slicer']);
+const CONTEXT_MENU_ADMIN_LABELS = new Set(['Move', 'Delete from Disk', 'Extract Model', 'Extract Zip Archive']);
+
+function filterContextMenuForRole(menuItems, role) {
+  const filtered = menuItems.filter((item) => {
+    if (item.type === 'separator') return true;
+    if (role === 'admin') return true;
+    if (CONTEXT_MENU_ADMIN_LABELS.has(item.label)) return false;
+    if (role === 'viewer' && !CONTEXT_MENU_VIEWER_LABELS.has(item.label)) return false;
+    return true;
+  });
+  // Collapse separators left dangling by removed items.
+  const out = [];
+  for (const item of filtered) {
+    if (item.type === 'separator' && (out.length === 0 || out[out.length - 1].type === 'separator')) continue;
+    out.push(item);
+  }
+  while (out.length && out[out.length - 1].type === 'separator') out.pop();
+  return out;
+}
 
 // Handler registry for WebSocket IPC calls in server mode
 // This allows us to directly invoke handlers without going through the renderer
@@ -435,6 +506,11 @@ function isUncPath(path) {
   // UNC paths on Windows start with \\
   // They cannot be local drive paths (C:\, D:\, etc.)
   return path.startsWith('\\\\') && !/^[A-Za-z]:/.test(path);
+}
+
+// macOS / Linux hosts (outside Docker) serve POSIX absolute paths
+function isPosixAbsolutePath(filePath) {
+  return process.platform !== 'win32' && typeof filePath === 'string' && filePath.startsWith('/');
 }
 
 // Check if running in Docker container
@@ -724,23 +800,47 @@ function startHttpServer(port = 5000, localhostOnly = false, options = {}) {
   const PORT = typeof port === 'number' ? port : parseInt(port, 10) || 5000;
   const HOST = localhostOnly ? '127.0.0.1' : '0.0.0.0';
   const forcePlainHttp = !!(options && options.forcePlainHttp);
+  // Only the public Server Mode listener requires accounts. The localhost
+  // listener (desktop MCP / extension) and the Electron UI server stay open.
+  const enforceAuth = !localhostOnly;
 
-  // Enable CORS for remote access
+  // Enable CORS for remote access. With accounts enabled, only MCP keeps the
+  // wildcard (bearer-authenticated, called by non-browser clients); every other
+  // route answers same-origin requests only.
   expressApp.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', '*');
+    const allowAll = !enforceAuth || /^\/mcp(?:\/|$)/.test(req.path);
+    const crossOrigin = !allowAll && !!req.headers.origin && !isSameOrigin(req);
+    if (allowAll) {
+      res.header('Access-Control-Allow-Origin', '*');
+    } else if (req.headers.origin && !crossOrigin) {
+      // Same-origin only: other sites get no ACAO header, so browsers refuse to read the response.
+      res.header('Access-Control-Allow-Origin', req.headers.origin);
+      res.header('Vary', 'Origin');
+    }
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID');
     res.header('Access-Control-Expose-Headers', 'Mcp-Session-Id, MCP-Protocol-Version');
     if (req.method === 'OPTIONS') {
-      res.sendStatus(200);
+      res.sendStatus(crossOrigin ? 403 : 200);
     } else {
       next();
     }
   });
 
+  if (enforceAuth) {
+    // Before the 50mb JSON parser so unauthenticated bodies are never read, and before every route.
+    const auth = getServerAuth();
+    expressApp.use(auth.middleware);
+    expressApp.use('/api/auth', auth.router);
+    expressApp.get('/login', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(__dirname, 'login.html'));
+    });
+  }
+
   // JSON body parser for extension upload (large payloads for base64 file)
   expressApp.use(express.json({ limit: '50mb' }));
-  registerMcpRoutes(expressApp, getMcpToolContext());
+  registerMcpRoutes(expressApp, getMcpToolContext(), { auth: enforceAuth });
   registerPuterAiProxyRoute(expressApp);
 
   // Serve static files from the application directory
@@ -824,6 +924,7 @@ ${bridgeCode}
   // Now register static file serving AFTER the route handler
   // This ensures the route handler takes precedence for the root path
   expressApp.use(express.static(appDir, {
+    dotfiles: 'deny',
     setHeaders: (res, filePath) => {
       if (filePath.endsWith('.webmanifest') || filePath.endsWith('manifest.json')) {
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
@@ -873,6 +974,12 @@ ${bridgeCode}
     try {
       // Extract file path from URL (everything after /api/file/)
       const filePath = decodeURIComponent(req.path.replace('/api/file/', ''));
+
+      if (enforceAuth && !isServableFilePath(filePath)) {
+        console.warn(`[Auth] ${req.auth ? req.auth.username : '?'} requested a file outside the library: ${filePath}`);
+        res.status(403).send('Forbidden: path is outside the library folders');
+        return;
+      }
       
       // Validate path (UNC paths on Windows, absolute paths in Docker)
       if (isDockerContainer()) {
@@ -884,7 +991,7 @@ ${bridgeCode}
       } else {
         // On Windows, allow both UNC paths and drive letter paths
         // In server mode, require UNC paths; in non-server mode, allow both
-        if (!isUncPath(filePath) && !/^[A-Za-z]:/.test(filePath)) {
+        if (!isUncPath(filePath) && !/^[A-Za-z]:/.test(filePath) && !isPosixAbsolutePath(filePath)) {
           if (isServerMode) {
             res.status(400).send('Invalid path: Server mode requires UNC paths');
           } else {
@@ -953,7 +1060,15 @@ ${bridgeCode}
     }
   });
 
-  registerHelperBundleRoute(expressApp, appDir);
+  // Server Mode: the helper cannot carry a browser session, so each bundle gets a
+  // download-only token for the signed-in user (listed and revocable under Users & Access).
+  registerHelperBundleRoute(expressApp, appDir, enforceAuth ? {
+    mintDownloadToken: async (req) => {
+      const created = users.createApiToken(db, req.auth.userId, { name: 'Slicer helper', scope: 'download' });
+      console.log(`[Auth] '${req.auth.username}' downloaded the helper bundle (download token ${created.record.prefix})`);
+      return created.token;
+    }
+  } : {});
 
   // Download endpoint for server mode - handles both regular files and zip entries
   expressApp.get('/api/download/*', async (req, res) => {
@@ -964,6 +1079,13 @@ ${bridgeCode}
       // Check if this is a zip entry
       const pathInfo = parseZipPath(filePath);
       let actualFilePath = filePath;
+
+      if (enforceAuth && !isServableFilePath(pathInfo.isZipEntry ? pathInfo.zipPath : filePath)) {
+        console.warn(`[Auth] ${req.auth ? req.auth.username : '?'} requested a download outside the library: ${filePath}`);
+        res.status(403).send('Forbidden: path is outside the library folders');
+        return;
+      }
+
       let fileName = path.basename(filePath);
       let fileData = null;
       
@@ -1010,7 +1132,7 @@ ${bridgeCode}
       } else {
         // On Windows, allow both UNC paths and drive letter paths (except temp files)
         // In server mode, require UNC paths; in non-server mode, allow both
-        if (!isUncPath(actualFilePath) && !/^[A-Za-z]:/.test(actualFilePath) && !isTempFile && !isServerManagedPath) {
+        if (!isUncPath(actualFilePath) && !/^[A-Za-z]:/.test(actualFilePath) && !isTempFile && !isServerManagedPath && !isPosixAbsolutePath(normalizedFilePath)) {
           if (isServerMode) {
             res.status(400).send('Invalid path: Server mode requires UNC paths');
           } else {
@@ -1093,6 +1215,7 @@ ${bridgeCode}
 
   // Serve static assets
   expressApp.use(express.static(appDir, {
+    dotfiles: 'deny',
     setHeaders: (res, filePath) => {
       // Set proper MIME types
       const ext = path.extname(filePath).toLowerCase();
@@ -1210,8 +1333,29 @@ ${bridgeCode}
   const pendingRequests = new Map();
   wsClients = new Set(); // Track all connected clients
 
-  wss.on('connection', (ws) => {
-    console.log('WebSocket client connected');
+  wss.on('connection', (ws, req) => {
+    // Cross-site WebSocket hijacking guard: a page on another origin must not
+    // ride along on a victim's cookie. Same-origin tabs send a matching Origin.
+    const origin = req && req.headers && req.headers.origin;
+    if (origin && !isSameOrigin(req)) {
+      console.warn('[WebSocket] Rejected connection from origin:', origin);
+      try { ws.close(1008, 'origin-not-allowed'); } catch (_) { /* ignore */ }
+      return;
+    }
+
+    // Server Mode: only a cookie session may drive the bridge. Bearer tokens are
+    // scoped to specific HTTP routes and never get a WebSocket.
+    let principal = null;
+    if (enforceAuth) {
+      principal = getServerAuth().resolvePrincipal(req);
+      if (!principal || principal.via !== 'session') {
+        console.warn('[WebSocket] Rejected unauthenticated connection from', req.socket && req.socket.remoteAddress);
+        try { ws.close(4401, 'unauthenticated'); } catch (_) { /* ignore */ }
+        return;
+      }
+    }
+    ws.auth = principal || null;
+    console.log('WebSocket client connected', principal ? `(${principal.username}, ${principal.role})` : '');
     wsClients.add(ws);
 
     // Bound concurrent IPC work per client. Unbounded Promise.all-style floods
@@ -1261,6 +1405,25 @@ ${bridgeCode}
       }
 
       try {
+        // Server Mode: authorize every message against the connection's role before
+        // touching a handler. Sends are broadcast-only; calls get an error reply.
+        if (enforceAuth) {
+          if (!ws.auth || ws.auth.sessionExpiresAt <= Date.now()) {
+            try { ws.close(4401, 'session-expired'); } catch (_) { /* ignore */ }
+            return;
+          }
+          const decision = (type === 'send' || type === 'event')
+            ? permissions.authorizeSendChannel(ws.auth, channel)
+            : permissions.authorizeChannel(ws.auth, channel, args);
+          if (!decision.ok) {
+            console.warn(`[WebSocket] ${ws.auth.username} (${ws.auth.role}) denied '${channel}': ${decision.message}`);
+            if (type !== 'send' && type !== 'event') {
+              try { ws.send(JSON.stringify({ id, type: 'error', error: decision.message, code: decision.code })); } catch (_) { /* ignore */ }
+            }
+            return;
+          }
+        }
+
         // Handle puter-ai-chat-response events from WebSocket clients (server mode)
         if (type === 'event' && channel === 'puter-ai-chat-response') {
           const [requestId, result] = args || [];
@@ -1353,7 +1516,9 @@ ${bridgeCode}
               }
             },
             // Add wsClient for server mode so createPuterIPCHandler can use it
-            wsClient: isServerMode ? ws : null
+            wsClient: isServerMode ? ws : null,
+            // Server Mode: the caller's role, for handlers that build role-aware UI (context menu)
+            auth: ws.auth || null
           };
           
           // Check if handler exists in registry (for direct invocation)
@@ -1372,23 +1537,25 @@ ${bridgeCode}
                 console.log('[WebSocket] Calling handler with flatArgs:', flatArgs, 'Length:', flatArgs.length);
               }
               const result = await handler(mockEvent, ...flatArgs);
+              // Server Mode: strip secrets (API keys, printer credentials) for non-admins
+              const visibleResult = enforceAuth ? permissions.filterResponse(ws.auth, channel, args, result) : result;
               
               // Convert ArrayBuffer to base64 for WebSocket transmission
-              let serializedResult = result;
-              if (result instanceof ArrayBuffer) {
-                const buffer = Buffer.from(result);
+              let serializedResult = visibleResult;
+              if (visibleResult instanceof ArrayBuffer) {
+                const buffer = Buffer.from(visibleResult);
                 serializedResult = {
                   __arrayBuffer: true,
                   data: buffer.toString('base64'),
-                  byteLength: result.byteLength
+                  byteLength: visibleResult.byteLength
                 };
-              } else if (result && result.buffer instanceof ArrayBuffer) {
+              } else if (visibleResult && visibleResult.buffer instanceof ArrayBuffer) {
                 // Handle TypedArray (Uint8Array, etc.)
-                const buffer = Buffer.from(result.buffer, result.byteOffset, result.byteLength);
+                const buffer = Buffer.from(visibleResult.buffer, visibleResult.byteOffset, visibleResult.byteLength);
                 serializedResult = {
                   __arrayBuffer: true,
                   data: buffer.toString('base64'),
-                  byteLength: result.byteLength
+                  byteLength: visibleResult.byteLength
                 };
               }
               
@@ -1399,11 +1566,7 @@ ${bridgeCode}
               }));
             } catch (error) {
               console.error(`Error in handler for '${channel}':`, error);
-              ws.send(JSON.stringify({
-                id,
-                type: 'error',
-                error: error.message || String(error)
-              }));
+              ws.send(JSON.stringify(wsErrorPayload(id, error)));
             }
           } else {
             // Fallback: Try to find handler using Electron's internal mechanism
@@ -1490,11 +1653,7 @@ ${bridgeCode}
           }
         } catch (error) {
           console.error('Error executing IPC call:', error);
-          ws.send(JSON.stringify({
-            id,
-            type: 'error',
-            error: error.message || String(error)
-          }));
+          ws.send(JSON.stringify(wsErrorPayload(id, error)));
         }
       } catch (error) {
         console.error('Error handling WebSocket message:', error);
@@ -3070,6 +3229,101 @@ ipcMain.handle('is-server-mode', () => {
   return isServerMode;
 });
 
+// ---- Accounts (Server Mode). Desktop has no login and is treated as admin. ----
+const DESKTOP_PRINCIPAL = { mode: 'desktop', authenticated: true, role: 'admin', user: { id: 0, username: 'local', displayName: '', role: 'admin' } };
+const SERVER_ONLY_MESSAGE = 'User management is only available in Server Mode';
+
+/** Principal for a direct (preload) IPC call: admin in desktop, absent otherwise. */
+function principalFromEvent(event) {
+  return (event && event.auth) || null;
+}
+
+function requireServerPrincipal(event) {
+  const auth = principalFromEvent(event);
+  if (!auth) throw new Error(SERVER_ONLY_MESSAGE);
+  return auth;
+}
+
+function requireServerAdmin(event) {
+  const auth = requireServerPrincipal(event);
+  if (!permissions.isAdmin(auth)) {
+    const err = new Error('This action requires the Admin role');
+    err.code = 'FORBIDDEN';
+    throw err;
+  }
+  return auth;
+}
+
+ipcMain.handle('auth-me', async (event) => {
+  if (!isServerMode) return DESKTOP_PRINCIPAL;
+  const auth = principalFromEvent(event);
+  if (!auth) return { mode: 'server', authenticated: false, user: null, role: null };
+  return getServerAuth().publicMe(auth);
+});
+
+ipcMain.handle('auth-change-password', async (event, payload) => {
+  // Browser clients use POST /api/auth/password; this serves direct calls (desktop/tests).
+  if (!isServerMode) throw new Error(SERVER_ONLY_MESSAGE);
+  const auth = requireServerPrincipal(event);
+  const user = users.getUserById(db, auth.userId);
+  if (!user) throw new Error('Not authenticated');
+  const { currentPassword, newPassword } = payload || {};
+  if (!await users.verifyPassword(String(currentPassword || ''), user.password_hash)) {
+    throw new Error('Current password is incorrect');
+  }
+  return users.setPassword(db, user.id, newPassword, auth.sessionId);
+});
+
+ipcMain.handle('users-list', async (event) => {
+  requireServerAdmin(event);
+  return users.listUsers(db);
+});
+
+ipcMain.handle('users-create', async (event, payload) => {
+  requireServerAdmin(event);
+  return users.createUser(db, payload || {});
+});
+
+ipcMain.handle('users-update', async (event, payload) => {
+  requireServerAdmin(event);
+  const { id, role, disabled, displayName } = payload || {};
+  let user = users.getUserById(db, id);
+  if (!user) throw new Error('User not found');
+  if (displayName !== undefined) user = users.setDisplayName(db, id, displayName);
+  if (role !== undefined && role !== user.role) user = users.setRole(db, id, role);
+  if (disabled !== undefined && !!disabled !== !!user.disabled) user = users.setDisabled(db, id, disabled);
+  return user;
+});
+
+ipcMain.handle('users-set-password', async (event, payload) => {
+  const admin = requireServerAdmin(event);
+  const { id, password } = payload || {};
+  // Keep the caller's own session alive when they reset their own password.
+  const keep = Number(id) === admin.userId ? admin.sessionId : null;
+  return users.setPassword(db, id, password, keep);
+});
+
+ipcMain.handle('users-delete', async (event, id) => {
+  requireServerAdmin(event);
+  return users.deleteUser(db, id);
+});
+
+ipcMain.handle('tokens-list', async (event) => {
+  requireServerAdmin(event);
+  return users.listApiTokens(db);
+});
+
+ipcMain.handle('tokens-create', async (event, payload) => {
+  requireServerAdmin(event);
+  const { userId, name, scope } = payload || {};
+  return users.createApiToken(db, userId, { name, scope });
+});
+
+ipcMain.handle('tokens-revoke', async (event, id) => {
+  requireServerAdmin(event);
+  return users.revokeApiToken(db, id);
+});
+
 // IPC handler to restart server
 ipcMain.handle('restart-server', async () => {
   if (!isServerMode) {
@@ -3403,6 +3657,13 @@ if (!gotTheLock) {
       // Server mode: start HTTP server and create hidden window for IPC
       if (isServerMode) {
         try {
+          // Accounts gate every browser connection; seed or issue a setup code first.
+          const auth = getServerAuth();
+          users.purgeExpiredSessions(db);
+          const bootstrap = await auth.bootstrapAdmin();
+          if (bootstrap.setupRequired && bootstrap.setupCode) {
+            console.log('[Auth] No admin account yet. Open the server in a browser and enter this setup code: ' + bootstrap.setupCode);
+          }
           await startHttpServer(getAppListenPort(), false); // Full server mode - listen on all interfaces
         } catch (err) {
           console.error('Server mode: failed to bind:', err.message);
@@ -3674,6 +3935,7 @@ function initializeDatabase() {
     softDelete.ensureSchema(db);
     gcodeIndex.ensureSchema(db);
     filamentCost.ensureSchema(db);
+    users.ensureSchema(db);
     
     // Initialize default settings
     initializeDefaultSettings();
@@ -10960,6 +11222,13 @@ ipcMain.handle('show-context-menu', async (event, fileIdentifier) => {
     }
   );
 
+  // Server Mode: drop items the caller's role may not use. event.auth is set by the
+  // WebSocket dispatcher; direct (desktop) calls carry no auth and keep the full menu.
+  const contextCaller = event && event.auth ? event.auth : null;
+  if (contextCaller && !permissions.isAdmin(contextCaller)) {
+    menuItems = filterContextMenuForRole(menuItems, permissions.hasRole(contextCaller, 'editor') ? 'editor' : 'viewer');
+  }
+
   const menu = Menu.buildFromTemplate(menuItems);
   
   // Get the window - use helper function that handles server mode
@@ -10971,11 +11240,14 @@ ipcMain.handle('show-context-menu', async (event, fileIdentifier) => {
     // Generate unique request ID for this context menu
     const requestId = `ctx_${++contextMenuRequestIdCounter}_${Date.now()}`;
     
-    // Store the menu items with their click handlers
+    // Store the menu items with their click handlers. In Server Mode the menu is
+    // bound to the session that asked for it, so only that user can execute it.
+    const callerAuth = event && event.auth ? event.auth : null;
     pendingContextMenus.set(requestId, {
       menuItems: menuItems,
       filePaths: filePaths,
       event: event,
+      sessionHash: callerAuth ? callerAuth.sessionId : null,
       timestamp: Date.now()
     });
     
@@ -11050,6 +11322,17 @@ const executeContextMenuActionHandler = async (event, requestId, itemIndex, subI
   const menuData = pendingContextMenus.get(requestId);
   if (!menuData) {
     throw new Error('Context menu request not found or expired');
+  }
+
+  // Server Mode: a pending menu can only be executed by the session that opened it,
+  // so a limited role can never fire an admin's filtered-out item.
+  if (menuData.sessionHash) {
+    const caller = event && event.auth ? event.auth : null;
+    if (!caller || caller.sessionId !== menuData.sessionHash) {
+      const err = new Error('This menu belongs to another session');
+      err.code = 'FORBIDDEN';
+      throw err;
+    }
   }
   
   const { menuItems, event: originalEvent } = menuData;
@@ -11796,6 +12079,23 @@ function getLibraryRootPaths() {
     }
   } catch (_) { /* db not ready */ }
   return roots;
+}
+
+function isPathUnderRoot(resolvedPath, root) {
+  let resolvedRoot;
+  try { resolvedRoot = path.resolve(root); } catch (_) { return false; }
+  const a = process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
+  const b = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  return a === b || a.startsWith(b + path.sep);
+}
+
+/** Server Mode: /api/file and /api/download only stream files inside the library or inbox folders. */
+function isServableFilePath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  let resolved;
+  try { resolved = path.resolve(filePath); } catch (_) { return false; }
+  const roots = [...getLibraryRootPaths(), ...getExtensionInboxDirectories()];
+  return roots.some((root) => isPathUnderRoot(resolved, root));
 }
 
 // Windows-scanned libraries reused in Docker still store C:\... paths. Try the

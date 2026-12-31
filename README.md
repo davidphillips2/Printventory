@@ -110,6 +110,45 @@ For example, if your computer's IP address is `192.168.1.100`:
 http://192.168.1.100:5000
 ```
 
+### Sign-in and roles
+
+Server Mode requires a username and password; the server is the security boundary, so every
+browser, WebSocket, HTTP route and MCP call is checked. Desktop mode has no login.
+
+**First run.** With no accounts yet, the server prints a one-time setup code in its log:
+
+```
+[Auth] No admin account exists. Open http://<host>:5000/ and create the first admin with setup code XXXX-XXXX-XXXX
+```
+
+Open the page, fill in the admin username/password and that code, and sign in. Alternatively seed the
+first admin from the environment (Docker-friendly): set **both** `PRINTVENTORY_ADMIN_USER` and
+`PRINTVENTORY_ADMIN_PASSWORD` before the first start. The variables are ignored once any account exists.
+
+**Roles.** Data is shared; roles only control actions. Admins create users under the account menu
+(top right) → **Users & Access**.
+
+| Capability | Viewer | Editor | Admin |
+|---|---|---|---|
+| Browse, search, 3D preview, download, stats, print queue, printer status | ✓ | ✓ | ✓ |
+| Edit models, tags, collections, saved searches, filaments, parts, maintenance logs; log prints; thumbnails; soft delete/restore; scan; upload to inbox; AI tagging | | ✓ | ✓ |
+| Settings (incl. AI/Spoolman/TLS keys), users and tokens, printer management, start print / send G-code, delete or move files on disk, organize library, purge, import/export, backup/restore, restart | | | ✓ |
+
+Theme, sort order, grid view and other personal UI preferences are saved for every role. Secret
+settings (API keys, Spoolman token) are hidden from non-admins. Disabling a user or changing their
+role signs them out immediately.
+
+**MCP clients and the slicer helper** cannot use browser cookies, so they use **API tokens**:
+**Users & Access → API tokens** → create a token with scope `MCP` (for `/mcp`) or `Download`
+(for the helper bundle; the helper download page mints one automatically). Tokens are shown once and
+can be revoked at any time. Tools are filtered by the token owner's role.
+
+**Files served over HTTP** (`/api/file/*`, `/api/download/*`) are limited to the STL Home, library and
+inbox folders; anything else on the host is refused.
+
+> **Breaking change for existing Server Mode installs:** after upgrading, the first visit shows the
+> create-admin page, and MCP clients need a token. See `CHANGELOG.md`.
+
 ### Important Requirements
 
 - **Path Requirements**: 
@@ -120,7 +159,7 @@ http://192.168.1.100:5000
     - Network shares must be mounted into the container (see [Docker Deployment](#docker-deployment-linux-server-mode))
 - **Network Access**: The server listens on all network interfaces (0.0.0.0) on port 5000
 - **Firewall**: You may need to allow Printventory through your firewall to access it from other devices
-- **Network Security**: Server Mode is designed for local network use. For production deployments, consider additional security measures
+- **Network Security**: Sign-in is enforced on the Server Mode port. Passwords are hashed with scrypt and sessions are HttpOnly cookies, but plain HTTP still sends them in clear text, so enable **HTTPS / SSL** (below) before exposing the port beyond a trusted LAN, and keep the port off the public Internet.
 - **HTTPS / SSL**: Open **Settings → HTTPS / SSL** to use custom PEM files, a self-signed LAN certificate, or Let's Encrypt (public DNS + inbound port 80). In server/Docker mode you can also set the **listen port** (default 5000; `https://` and `wss://` on that port). `PRINTVENTORY_PORT` seeds the port when unset. `PRINTVENTORY_TLS_*` environment variables override the certificate UI. Reverse proxies should leave in-app TLS off and upgrade WebSockets.
 - **STL Home Setting**: The STL Home setting follows the same path format rules as regular scanning. See the [STL Home Setting](#stl-home-setting-server-mode) section below for details on automatic and periodic scanning.
 

@@ -74,6 +74,14 @@ services:
       # port in `ports:` above. PRINTVENTORY_ENV_OVERRIDES_SETTINGS=1 makes this win every start.
       # - PRINTVENTORY_PORT=5001
       #
+      # --- Sign-in (required): first admin --------------------------------------------------
+      # Server Mode requires a login. With no accounts, the log prints a one-time setup code
+      # to create the first admin in the browser. Or seed it from env before the first start
+      # (set BOTH; ignored once any account exists; change the password after signing in).
+      # - PRINTVENTORY_ADMIN_USER=admin
+      # - PRINTVENTORY_ADMIN_PASSWORD=change-me-now
+      # MCP clients / slicer helper use API tokens (account menu → Users & Access), not these.
+      #
       # --- HTTPS (optional): TLS terminates in Printventory (no reverse proxy required) ---
       # Preferred: open Settings → HTTPS / SSL in the UI (custom PEM paths, Let's Encrypt, or self-signed).
       # Settings persist in ./data. Let's Encrypt also needs ports 80:80 published.

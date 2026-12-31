@@ -22,6 +22,7 @@
   <link rel="stylesheet" href="mobile-ui.css">
   <link rel="stylesheet" href="organize-library.css">
   <link rel="stylesheet" href="toast.css">
+  <link rel="stylesheet" href="users.css">
   <link rel="stylesheet" href="jobs-panel.css">
   <link rel="stylesheet" href="command-palette.css">
   <link rel="stylesheet" href="empty-state.css">
@@ -1478,6 +1479,88 @@
         <div class="dialog-buttons">
           <button type="button" id="save-https-settings" onclick="if(typeof window.saveHttpsSettingsFromDialog==='function')window.saveHttpsSettingsFromDialog()">Save and apply</button>
           <button type="button" id="cancel-https-settings" onclick="document.getElementById('https-settings-dialog')?.close()">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="users-dialog" class="modal users-dialog">
+      <h3>Users &amp; Access</h3>
+      <div class="users-tabs">
+        <button type="button" class="users-tab active" data-tab="users">Users</button>
+        <button type="button" class="users-tab" data-tab="tokens">API tokens</button>
+      </div>
+      <section id="users-tab-users">
+        <form id="users-add-form" class="users-add-form" autocomplete="off">
+          <div class="form-group">
+            <label for="users-new-username">Username</label>
+            <input type="text" id="users-new-username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          </div>
+          <div class="form-group">
+            <label for="users-new-password">Password</label>
+            <input type="password" id="users-new-password" minlength="8" maxlength="200" autocomplete="new-password" required>
+          </div>
+          <div class="form-group">
+            <label for="users-new-role">Role</label>
+            <select id="users-new-role">
+              <option value="viewer">Viewer</option>
+              <option value="editor">Editor</option>
+              <option value="admin">Admin</option>
+            </select>
+          </div>
+          <button type="submit" id="users-add-button">Add user</button>
+        </form>
+        <p class="setting-description"><strong>Viewers</strong> browse, search and download. <strong>Editors</strong> also change library content (models, tags, collections, prints). <strong>Admins</strong> additionally manage settings, users, printers, files on disk and backups.</p>
+        <div id="users-list"></div>
+      </section>
+      <section id="users-tab-tokens" hidden>
+        <form id="tokens-create-form" autocomplete="off">
+          <div class="form-group">
+            <label for="tokens-user">User</label>
+            <select id="tokens-user"></select>
+          </div>
+          <div class="form-group">
+            <label for="tokens-name">Name</label>
+            <input type="text" id="tokens-name" maxlength="64" placeholder="Claude Desktop" autocomplete="off">
+          </div>
+          <div class="form-group">
+            <label for="tokens-scope">Scope</label>
+            <select id="tokens-scope">
+              <option value="mcp">MCP</option>
+              <option value="download">Slicer helper / download</option>
+            </select>
+          </div>
+          <button type="submit" id="tokens-create-button">Create token</button>
+        </form>
+        <p class="setting-description">API tokens are for programs that cannot sign in with a password. MCP clients send <code>Authorization: Bearer &lt;token&gt;</code> to <code>/mcp</code>; the token has the role of the user it belongs to. Slicer-helper tokens are created automatically when someone downloads the helper bundle.</p>
+        <div id="tokens-reveal" hidden>
+          <code id="tokens-reveal-value"></code>
+          <button type="button" id="tokens-copy" class="secondary-button">Copy</button>
+        </div>
+        <div id="tokens-list"></div>
+      </section>
+      <p id="users-error" class="warning-text"></p>
+      <div class="dialog-buttons">
+        <button type="button" id="users-dialog-close">Close</button>
+      </div>
+    </dialog>
+    <dialog id="change-password-dialog" class="modal">
+      <form id="change-password-form" method="dialog" autocomplete="off">
+        <h3>Change Password</h3>
+        <div class="form-group">
+          <label for="change-password-current">Current password</label>
+          <input type="password" id="change-password-current" autocomplete="current-password" required>
+        </div>
+        <div class="form-group">
+          <label for="change-password-new">New password</label>
+          <input type="password" id="change-password-new" minlength="8" maxlength="200" autocomplete="new-password" required>
+        </div>
+        <div class="form-group">
+          <label for="change-password-confirm">Confirm new password</label>
+          <input type="password" id="change-password-confirm" minlength="8" maxlength="200" autocomplete="new-password" required>
+        </div>
+        <p id="change-password-error" class="warning-text"></p>
+        <div class="dialog-buttons">
+          <button type="submit" id="change-password-save">Change password</button>
+          <button type="button" id="change-password-cancel">Cancel</button>
         </div>
       </form>
     </dialog>
@@ -3306,6 +3389,7 @@ docker run -d --name printventory-server -p 5000:5000 -v printventory-data:/root
   </script>
   <script src="thumbnail-progress.js"></script>
   <script src="toast.js"></script>
+  <script src="users-ui.js"></script>
   <script src="jobs-panel.js"></script>
   <script src="theme-mode.js"></script>
   <script src="shortcuts.js"></script>

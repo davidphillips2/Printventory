@@ -57,6 +57,8 @@ ipcRenderer.on = function(channel, ...args) {
 
 contextBridge.exposeInMainWorld('electron', {
   isServerMode: () => ipcRenderer.invoke('is-server-mode'),
+  // Desktop has no login: the main process reports the local user as admin.
+  authMe: () => ipcRenderer.invoke('auth-me'),
   sendSupportLogs: (payload) => ipcRenderer.invoke('send-support-logs', payload || {}),
   // True only in the Electron hidden window while --server is active (not browser clients).
   isServerThumbnailWorker: () => checkIsServerMode(),

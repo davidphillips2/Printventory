@@ -130,6 +130,70 @@
   }
   let connectInFlight = false;
 
+  // ---- Accounts (Server Mode). The bridge only opens a WebSocket once the
+  // session cookie is known to be valid; the desktop localhost listener has no
+  // accounts and reports no auth status, which is treated as "no login". ----
+  let authState = null;      // { mode:'server', authenticated, user, role } once checked
+  let authChecked = false;
+  let authCheckPromise = null;
+  const AUTH_DESKTOP = { mode: 'desktop', authenticated: true, role: 'admin', user: null };
+
+  function redirectToLogin(url) {
+    try { window.location.replace(url); } catch (_) { /* ignore */ }
+  }
+
+  function ensureAuthChecked() {
+    if (!authCheckPromise) {
+      authCheckPromise = fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' })
+        .then(function(res) { return res.ok ? res.json() : null; })
+        .catch(function() { return null; })
+        .then(function(status) {
+          if (!status || status.mode !== 'server') {
+            authState = null; // desktop localhost listener (MCP/extension): no accounts
+            authChecked = true;
+            return authState;
+          }
+          if (!status.authenticated) {
+            redirectToLogin(status.setupRequired ? '/login?setup=1' : '/login?reason=expired');
+            return new Promise(function() {}); // page is navigating away; never resolve
+          }
+          return fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' })
+            .then(function(res) { return res.ok ? res.json() : null; })
+            .catch(function() { return null; })
+            .then(function(me) {
+              authState = me || null;
+              authChecked = true;
+              return authState;
+            });
+        });
+    }
+    return authCheckPromise;
+  }
+
+  /** Resolves to the current user's { mode, authenticated, role, user }. */
+  window.electron.authMe = function() {
+    return ensureAuthChecked().then(function(state) { return state || AUTH_DESKTOP; });
+  };
+  window.electron.currentUser = function() { return authState; };
+  window.electron.logOut = async function() {
+    try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (_) { /* ignore */ }
+    redirectToLogin('/login?reason=loggedout');
+  };
+
+  let lastForbiddenToastAt = 0;
+  function notifyForbidden(message) {
+    const now = Date.now();
+    if (now - lastForbiddenToastAt < 3000) return; // one toast per burst
+    lastForbiddenToastAt = now;
+    const text = 'Your role does not allow this action.';
+    console.warn('[Bridge] Refused by server:', message);
+    if (typeof window.showToast === 'function') {
+      try { window.showToast(text, { type: 'error' }); } catch (_) { /* ignore */ }
+    } else {
+      window.alert(text);
+    }
+  }
+
   // Promise that resolves when WebSocket connects (so first load doesn't run before bridge is ready)
   let connectionReadyResolve;
   let connectionReady = new Promise(function(resolve) {
@@ -308,6 +372,13 @@
   
   function connect() {
     try {
+      // First connection waits for the session check; callers poll connect() until it resolves.
+      if (!authChecked) {
+        if (!authCheckPromise) {
+          ensureAuthChecked().then(function() { connect(); });
+        }
+        return;
+      }
       // Avoid stacking sockets: concurrent makeIpcCall used to overwrite `ws` while CONNECTING,
       // which produced "connected" logs with readyState 0 and spurious "connection failed" errors.
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -362,7 +433,10 @@
             if (pending) {
               if (BRIDGE_DEBUG) console.log('[Bridge] Rejecting pending request:', data.id, data.error);
               pendingRequests.delete(data.id);
-              pending.reject(new Error(data.error));
+              const err = new Error(data.error);
+              if (data.code) err.code = data.code;
+              if (data.code === 'FORBIDDEN') notifyForbidden(data.error);
+              pending.reject(err);
             }
           } else if (data.type === 'event') {
             // Handle events (like 'refresh-grid', 'scan-progress', etc.)
@@ -420,6 +494,18 @@
         if (ws === socket) {
           connectInFlight = false;
           ws = null;
+          // The server closed us on purpose: 4401 session gone/expired, 4403 session
+          // revoked, 1008 origin refused. Reconnecting cannot fix these; go back to sign-in.
+          if (event.code === 4401 || event.code === 4403) {
+            authChecked = false;
+            authCheckPromise = null;
+            redirectToLogin(event.code === 4403 ? '/login?reason=revoked' : '/login?reason=expired');
+            return;
+          }
+          if (event.code === 1008) {
+            console.error('[Bridge] Server refused the connection origin.');
+            return;
+          }
           // Allow future whenConnected() callers to wait for reconnect
           if (!connectionReadyResolve) {
             resetConnectionReady();
@@ -728,7 +814,16 @@
     'getDueMaintenanceReminders': 'get-due-maintenance-reminders',
     'dismissMaintenanceReminder': 'dismiss-maintenance-reminder',
     'checkMaintenanceOnLaunch': 'check-maintenance-on-launch',
-    'uploadToInbox': 'upload-to-inbox'
+    'uploadToInbox': 'upload-to-inbox',
+    // accounts (Server Mode)
+    'usersList': 'users-list',
+    'usersCreate': 'users-create',
+    'usersUpdate': 'users-update',
+    'usersSetPassword': 'users-set-password',
+    'usersDelete': 'users-delete',
+    'tokensList': 'tokens-list',
+    'tokensCreate': 'tokens-create',
+    'tokensRevoke': 'tokens-revoke'
   };
   
   // Create proxy methods for all IPC calls IMMEDIATELY and SYNCHRONOUSLY

@@ -291,7 +291,8 @@
       return;
     }
     try {
-      if (modelPath && typeof window.electron.indexSlicedFiles === 'function') {
+      // Indexing writes to the library; viewers only list what is already attached.
+      if (modelPath && typeof window.electron.indexSlicedFiles === 'function' && (window.currentUserRole || 'admin') !== 'viewer') {
         await window.electron.indexSlicedFiles(modelId, modelPath);
       }
       const files = await window.electron.listSlicedFiles(modelId);

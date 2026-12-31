@@ -32,12 +32,16 @@ function originFromRequest(req) {
   return safePublicOrigin(proto + '://' + host);
 }
 
-function bundleConfig(origin, insecure) {
-  return {
+function bundleConfig(origin, insecure, token) {
+  const config = {
     origins: [safePublicOrigin(origin)],
     tlsInsecure: Boolean(insecure),
     slicers: []
   };
+  // Servers that require accounts embed a download-only token so the helper can
+  // fetch models without a browser session. Desktop (no accounts) sends none.
+  if (token) config.token = token;
+  return config;
 }
 
 function windowsInstaller() {
@@ -173,7 +177,7 @@ function unixInstaller() {
   ].join('\n');
 }
 
-function installReadme(origin) {
+function installReadme(origin, hasToken) {
   return [
     'Printventory helper',
     '',
@@ -185,12 +189,15 @@ function installReadme(origin) {
     '',
     'If Node.js is not already installed, the installer downloads the official LTS release from nodejs.org.',
     'After it finishes, add the slicer path in Printventory Slicer Settings.',
+    hasToken
+      ? 'This package contains an access token that can download models as the account that built it. Keep it private; revoke it under Users & Access if it leaks.'
+      : '',
     ''
   ].join('\n');
 }
 
-async function buildHelperBundle({ appDir, origin, insecure }) {
-  const config = bundleConfig(origin, insecure);
+async function buildHelperBundle({ appDir, origin, insecure, token }) {
+  const config = bundleConfig(origin, insecure, token);
   const helperJs = fs.readFileSync(path.join(appDir, 'helper', 'printventory-helper.js'));
   const protocolJs = fs.readFileSync(path.join(appDir, 'slicer-protocol.js'));
   const launchJs = fs.readFileSync(path.join(appDir, 'slicer-launch.js'));
@@ -203,16 +210,26 @@ async function buildHelperBundle({ appDir, origin, insecure }) {
   zip.file('install.cmd', windowsInstaller());
   zip.file('install.sh', shell, { unixPermissions: 0o755 });
   zip.file('install.command', shell, { unixPermissions: 0o755 });
-  zip.file('INSTALL.txt', installReadme(config.origins[0]));
+  zip.file('INSTALL.txt', installReadme(config.origins[0], !!config.token));
   return zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' });
 }
 
-function registerHelperBundleRoute(expressApp, appDir) {
+/**
+ * @param options.mintDownloadToken  async (req) => token | null. Only passed by the
+ *   Server Mode listener, which has already authenticated the request.
+ */
+function registerHelperBundleRoute(expressApp, appDir, options = {}) {
   expressApp.get('/api/helper/bundle', async (req, res) => {
     try {
       const origin = originFromRequest(req);
       const insecure = req.query.insecure === '1' || req.query.insecure === 'true';
-      const body = await buildHelperBundle({ appDir, origin, insecure });
+      const mint = typeof options.mintDownloadToken === 'function' ? options.mintDownloadToken : null;
+      if (mint && !(req.auth && req.auth.via === 'session')) {
+        // Tokens are minted for signed-in users only; a bearer token cannot mint more tokens.
+        return res.status(401).type('text/plain').send('Sign in to download the helper bundle.');
+      }
+      const token = mint ? await mint(req) : null;
+      const body = await buildHelperBundle({ appDir, origin, insecure, token });
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="Printventory-Helper.zip"');
       res.send(body);

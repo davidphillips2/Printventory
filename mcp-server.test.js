@@ -7,7 +7,8 @@ const {
   listToolDefinitions,
   buildMcpClientConfig,
   toDataUrl,
-  handleMcpJsonRpc
+  handleMcpJsonRpc,
+  registerMcpRoutes
 } = require('./mcp-server');
 
 function test(name, fn) {
@@ -270,6 +271,90 @@ async function runAsync() {
     const tool = listToolDefinitions().find((entry) => entry.name === 'get_models_missing_thumbnails');
     assert.ok(tool.inputSchema.properties.offset);
     assert.ok(tool.inputSchema.properties.excludeIds);
+  });
+
+  // ---- Server Mode accounts: per-tool role gating ----
+
+  await test('tools/list only shows tools the role may call', async () => {
+    const listFor = async (principal) => (await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, mockCtx({}), principal)).result.tools;
+    const all = await listFor(null);
+    const viewer = await listFor({ userId: 1, role: 'viewer' });
+    const editor = await listFor({ userId: 1, role: 'editor' });
+    const admin = await listFor({ userId: 1, role: 'admin' });
+    assert.strictEqual(all.length, listToolDefinitions().length, 'no principal = no accounts enforced (desktop)');
+    assert.strictEqual(admin.length, all.length);
+    assert.ok(viewer.length < editor.length && editor.length < admin.length);
+    assert.ok(viewer.some((t) => t.name === 'search_models'));
+    assert.ok(!viewer.some((t) => t.name === 'update_model'));
+    assert.ok(editor.some((t) => t.name === 'update_model'));
+    assert.ok(!editor.some((t) => t.name === 'trash_file'));
+  });
+
+  await test('tools/call is refused below the required role and never reaches ctx', async () => {
+    let called = 0;
+    const ctx = mockCtx({
+      deleteTag: async () => { called += 1; return { ok: true }; },
+      trashFile: async () => { called += 1; return { ok: true }; }
+    });
+    const call = (principal, name) => handleMcpJsonRpc({
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: { name: 'x', filePath: '/m.stl' } }
+    }, ctx, principal);
+
+    // Deleting a tag is an editor action; deleting a file on disk is admin-only.
+    let res = await call({ userId: 1, role: 'viewer' }, 'delete_tag');
+    assert.ok(res.result.isError, JSON.stringify(res));
+    assert.ok(res.result.content[0].text.includes('Editor'));
+    assert.strictEqual(called, 0, 'handler not invoked');
+
+    res = await call({ userId: 1, role: 'editor' }, 'delete_tag');
+    assert.strictEqual(res.result.isError, undefined);
+    assert.strictEqual(called, 1);
+
+    res = await call({ userId: 1, role: 'editor' }, 'trash_file');
+    assert.ok(res.result.isError, JSON.stringify(res));
+    assert.ok(res.result.content[0].text.includes('Admin'));
+    assert.strictEqual(called, 1, 'file deletion not invoked for an editor');
+
+    res = await call({ userId: 1, role: 'admin' }, 'trash_file');
+    assert.strictEqual(res.result.isError, undefined);
+    assert.strictEqual(called, 2);
+  });
+
+  await test('registerMcpRoutes with accounts on accepts bearer tokens only', async () => {
+    const handlers = {};
+    registerMcpRoutes({
+      post: (p, h) => { handlers.post = h; },
+      get: (p, h) => { handlers.get = h; },
+      delete: (p, h) => { handlers.del = h; }
+    }, mockCtx({}), { auth: true });
+
+    const mockRes = () => {
+      const res = { statusCode: 200, body: null, headers: {} };
+      res.status = (c) => { res.statusCode = c; return res; };
+      res.json = (b) => { res.body = b; return res; };
+      res.setHeader = (k, v) => { res.headers[k] = v; return res; };
+      res.end = () => res;
+      return res;
+    };
+    const body = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+
+    let res = mockRes();
+    await handlers.post({ headers: {}, body }, res);
+    assert.strictEqual(res.statusCode, 401, 'no principal');
+
+    res = mockRes();
+    await handlers.post({ headers: {}, auth: { via: 'session', role: 'admin' }, body }, res);
+    assert.strictEqual(res.statusCode, 401, 'a browser session cookie is not enough');
+
+    res = mockRes();
+    await handlers.post({ headers: {}, auth: { via: 'token', userId: 5, role: 'viewer' }, body }, res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.ok(res.body.result.tools.some((t) => t.name === 'search_models'));
+    assert.ok(!res.body.result.tools.some((t) => t.name === 'remove_model'));
+
+    const cfg = buildMcpClientConfig('http://host:5000/mcp', 'pv_m_secret');
+    assert.deepStrictEqual(cfg.mcpServers.printventory.headers, { Authorization: 'Bearer pv_m_secret' });
+    assert.strictEqual(buildMcpClientConfig('http://host:5000/mcp').mcpServers.printventory.headers, undefined);
   });
 }
 

@@ -4,6 +4,15 @@ All notable changes contributed via pull request are documented in this file.
 
 ## [Unreleased]
 
+### ⚠ Breaking: Server Mode now requires sign-in
+- Server Mode (`--server`, Docker) enforces username + password login with three roles — **Viewer**, **Editor**, **Admin** — on every browser, WebSocket, HTTP and MCP request. Desktop mode is unchanged (no login).
+- Existing Server Mode installs: the first visit after upgrading shows a create-admin page using a setup code printed in the server log. Set `PRINTVENTORY_ADMIN_USER` / `PRINTVENTORY_ADMIN_PASSWORD` to seed the first admin instead (ignored once an account exists).
+- MCP clients and the slicer helper need an **API token** (Users & Access → API tokens); cookies are not accepted on `/mcp`. Tools are filtered by the token owner's role.
+- Files served over HTTP are restricted to the STL Home, library and inbox folders.
+- Viewer sessions no longer trigger admin-only actions: the menu bar is filtered per role, client-side thumbnail generation is skipped, and the manager dialogs hide create/detect controls.
+- Fixed: `/api/file/*` and `/api/download/*` rejected every POSIX absolute path on non-Windows hosts outside Docker.
+- New scripts: `npm run test:users`, `npm run test:auth`, `npm run test:permissions`.
+
 ## [3.0.3] - 2026-10-30
 
 ### Collections & saved searches

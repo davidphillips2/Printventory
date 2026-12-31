@@ -67,17 +67,28 @@ function log(line) {
   }
 }
 
+function normalizeTokens(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
 function loadConfig() {
   try {
     const parsed = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
     return {
       origins: Array.isArray(parsed.origins) ? parsed.origins : [],
       tlsInsecure: Boolean(parsed.tlsInsecure),
-      slicers: Array.isArray(parsed.slicers) ? parsed.slicers : []
+      slicers: Array.isArray(parsed.slicers) ? parsed.slicers : [],
+      // Per-server download tokens, embedded in the helper bundle by servers that require accounts.
+      tokens: normalizeTokens(parsed.tokens)
     };
   } catch (error) {
-    return { origins: [], tlsInsecure: false, slicers: [] };
+    return { origins: [], tlsInsecure: false, slicers: [], tokens: {} };
   }
+}
+
+function tokenForOrigin(config, origin) {
+  const tokens = normalizeTokens(config && config.tokens);
+  return typeof tokens[origin] === 'string' ? tokens[origin] : '';
 }
 
 function saveConfig(config) {
@@ -295,7 +306,7 @@ function fileNameFromModelPath(filePath, index) {
   return String(index + 1) + '-' + cleaned;
 }
 
-function downloadFile(urlString, destPath, { tlsInsecure, allowedOrigin, redirectsLeft }) {
+function downloadFile(urlString, destPath, { tlsInsecure, allowedOrigin, redirectsLeft, token }) {
   const remaining = redirectsLeft == null ? 3 : redirectsLeft;
   return new Promise((resolve, reject) => {
     let url;
@@ -314,9 +325,11 @@ function downloadFile(urlString, destPath, { tlsInsecure, allowedOrigin, redirec
       return;
     }
     const lib = url.protocol === 'https:' ? https : http;
+    const headers = { 'User-Agent': 'PrintventoryHelper' };
+    if (token) headers.Authorization = 'Bearer ' + token;
     const req = lib.get(url, {
       rejectUnauthorized: !tlsInsecure,
-      headers: { 'User-Agent': 'PrintventoryHelper' }
+      headers
     }, (res) => {
       const status = res.statusCode || 0;
       if (status >= 300 && status < 400 && res.headers.location) {
@@ -326,7 +339,15 @@ function downloadFile(urlString, destPath, { tlsInsecure, allowedOrigin, redirec
           return;
         }
         const next = new URL(res.headers.location, url).toString();
-        downloadFile(next, destPath, { tlsInsecure, allowedOrigin, redirectsLeft: remaining - 1 }).then(resolve, reject);
+        downloadFile(next, destPath, { tlsInsecure, allowedOrigin, redirectsLeft: remaining - 1, token }).then(resolve, reject);
+        return;
+      }
+      if (status === 401 || status === 403) {
+        res.resume();
+        reject(new Error(
+          'The server refused the download (' + status + '). This server requires accounts: ' +
+          'download the helper bundle again from that server while signed in, so it carries an access token.'
+        ));
         return;
       }
       if (status !== 200) {
@@ -385,7 +406,11 @@ async function handleUrl(rawUrl) {
     const dest = path.join(jobDir, fileNameFromModelPath(filePath, i));
     const downloadUrl = protocol.buildModelDownloadUrl(origin, filePath);
     log('download ' + downloadUrl);
-    await downloadFile(downloadUrl, dest, { tlsInsecure: config.tlsInsecure, allowedOrigin: origin });
+    await downloadFile(downloadUrl, dest, {
+      tlsInsecure: config.tlsInsecure,
+      allowedOrigin: origin,
+      token: tokenForOrigin(config, origin)
+    });
     localPaths.push(dest);
   }
   await launchSlicer(slicer.path, localPaths, slicer.name);
@@ -461,7 +486,8 @@ function readBundledConfig() {
   return {
     origins: Array.isArray(parsed.origins) ? parsed.origins : [],
     tlsInsecure: Boolean(parsed.tlsInsecure),
-    slicers: Array.isArray(parsed.slicers) ? parsed.slicers : []
+    slicers: Array.isArray(parsed.slicers) ? parsed.slicers : [],
+    token: typeof parsed.token === 'string' ? parsed.token : ''
   };
 }
 
@@ -475,6 +501,12 @@ function install(parsed) {
   });
   if (bundled && bundled.tlsInsecure) config.tlsInsecure = true;
   if (bundled) bundled.slicers.forEach((slicer) => upsertSlicer(config, slicer));
+  // The bundle's download token belongs to the server that built it. Re-installing
+  // a fresh bundle replaces it (tokens are revoked when a user is disabled or deleted).
+  if (bundled && bundled.token && bundled.origins.length) {
+    config.tokens = normalizeTokens(config.tokens);
+    config.tokens[normalizeOrigin(bundled.origins[0])] = bundled.token;
+  }
   if (!config.origins.length) {
     throw new Error('Pass --origin http://your-server:5000 (the address you use in the browser)');
   }
@@ -559,5 +591,7 @@ module.exports = {
   saveConfig,
   parseCli,
   handleUrl,
+  downloadFile,
+  tokenForOrigin,
   fileNameFromModelPath
 };

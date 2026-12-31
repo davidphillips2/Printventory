@@ -443,10 +443,14 @@
     const host = document.getElementById('mobile-more-sections');
     if (!host) return;
     host.replaceChildren();
+    // The account menu's button shows the signed-in username, so look it up by class.
+    const accountGroup = document.querySelector('#server-menu-bar .server-menu-account');
+    const accountName = accountGroup ? (accountGroup.querySelector('.server-menu-button')?.textContent || '').trim() : '';
     const sections = [
       { title: 'Tools', items: readMenuGroup('Tools').filter((item) => item.type !== 'action' || !PROMOTED_TOOLS.has(item.label)) },
       { title: 'Settings', items: readMenuGroup('Settings') },
-      { title: 'Help', items: readMenuGroup('Help') }
+      { title: 'Help', items: readMenuGroup('Help') },
+      { title: 'Account', items: accountName ? readMenuGroup(accountName) : [] }
     ];
     sections.forEach((section) => {
       const useful = section.items.some((item) => item.type !== 'sep');

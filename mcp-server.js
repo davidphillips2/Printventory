@@ -7,6 +7,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const permissions = require('./permissions');
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -754,12 +755,13 @@ function clampLimit(value, fallback, max) {
   return Math.min(n, max);
 }
 
-function buildMcpClientConfig(url) {
+function buildMcpClientConfig(url, token) {
+  const server = { url };
+  // Server Mode requires an API token (Users & Access → API tokens, scope MCP).
+  if (token) server.headers = { Authorization: `Bearer ${token}` };
   return {
     mcpServers: {
-      printventory: {
-        url
-      }
+      printventory: server
     }
   };
 }
@@ -768,7 +770,13 @@ function listToolDefinitions() {
   return TOOL_DEFINITIONS.slice();
 }
 
-async function callTool(name, args, ctx) {
+// `principal` is the caller's { userId, role } when Server Mode accounts are
+// enforced, and null on the desktop localhost listener (no accounts there).
+async function callTool(name, args, ctx, principal) {
+  if (principal) {
+    const decision = permissions.authorizeMcpTool(principal, name);
+    if (!decision.ok) throw Object.assign(new Error(decision.message), { code: decision.code });
+  }
   const a = args && typeof args === 'object' ? args : {};
   switch (name) {
     case 'search_models':
@@ -962,7 +970,7 @@ function initializeResult(params, getVersion) {
   };
 }
 
-async function handleMcpJsonRpc(message, ctx) {
+async function handleMcpJsonRpc(message, ctx, principal = null) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) {
     return jsonRpcError(null, -32600, 'Invalid Request');
   }
@@ -987,16 +995,20 @@ async function handleMcpJsonRpc(message, ctx) {
     }
     if (method === 'tools/list') {
       if (isNotification) return null;
-      return jsonRpcResult(id, { tools: listToolDefinitions() });
+      // With accounts enforced, each caller only sees the tools their role may call.
+      const tools = principal ? permissions.filterMcpTools(principal, listToolDefinitions()) : listToolDefinitions();
+      return jsonRpcResult(id, { tools });
     }
     if (method === 'tools/call') {
       if (isNotification) return null;
       const name = params && params.name;
       if (!name) return jsonRpcError(id, -32602, 'Missing tool name');
       try {
-        const result = await callTool(name, (params && params.arguments) || {}, ctx);
+        const result = await callTool(name, (params && params.arguments) || {}, ctx, principal);
         return jsonRpcResult(id, textResult(result === undefined ? { ok: true } : result));
       } catch (err) {
+        if (err && err.code === 'UNAUTHENTICATED') return jsonRpcError(id, -32001, err.message);
+        if (err && err.code === 'FORBIDDEN') return jsonRpcResult(id, textResult({ error: err.message, code: 'FORBIDDEN' }, true));
         return jsonRpcResult(id, textResult({ error: err.message || String(err) }, true));
       }
     }
@@ -1022,7 +1034,9 @@ function setMcpHeaders(res, sessionId) {
   if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
 }
 
-async function handleMcpPost(req, res, ctx) {
+async function handleMcpPost(req, res, ctx, auth) {
+  const principal = mcpPrincipal(req, res, auth);
+  if (!principal) return null;
   const sessionId = req.headers['mcp-session-id'] || crypto.randomUUID();
   const body = req.body;
 
@@ -1034,7 +1048,7 @@ async function handleMcpPost(req, res, ctx) {
   const messages = Array.isArray(body) ? body : [body];
   const responses = [];
   for (const msg of messages) {
-    const response = await handleMcpJsonRpc(msg, ctx);
+    const response = await handleMcpJsonRpc(msg, ctx, principal);
     if (response) responses.push(response);
   }
 
@@ -1058,7 +1072,9 @@ async function handleMcpPost(req, res, ctx) {
   return res.status(200).json(payload);
 }
 
-function handleMcpGet(req, res, ctx) {
+function handleMcpGet(req, res, ctx, auth) {
+  const principal = mcpPrincipal(req, res, auth);
+  if (!principal) return null;
   const sessionId = req.headers['mcp-session-id'] || crypto.randomUUID();
   setMcpHeaders(res, sessionId);
   const accept = String(req.headers.accept || '');
@@ -1079,13 +1095,14 @@ function handleMcpGet(req, res, ctx) {
     return;
   }
   const version = typeof ctx.getVersion === 'function' ? ctx.getVersion() : '0';
+  const tools = principal ? permissions.filterMcpTools(principal, listToolDefinitions()) : listToolDefinitions();
   return res.status(200).json({
     name: SERVER_NAME,
     version,
     transport: 'streamable-http',
     protocolVersion: MCP_PROTOCOL_VERSION,
     endpoint: '/mcp',
-    tools: listToolDefinitions().map((t) => t.name)
+    tools: tools.map((t) => t.name)
   });
 }
 
@@ -1094,10 +1111,25 @@ function handleMcpDelete(req, res) {
   return res.status(200).end();
 }
 
-function registerMcpRoutes(expressApp, ctx) {
+/**
+ * With accounts enforced (`auth` truthy) MCP only accepts a bearer token whose
+ * scope covers /mcp; a browser session cookie is never enough. Returns the
+ * principal (null when accounts are not enforced), or sends 401 and returns undefined.
+ */
+function mcpPrincipal(req, res, auth) {
+  if (!auth) return null;
+  if (!req.auth || req.auth.via !== 'token') {
+    res.status(401).json({ error: 'MCP requires an API token (Authorization: Bearer). Create one under Users & Access.', code: 'UNAUTHENTICATED' });
+    return undefined;
+  }
+  return { userId: req.auth.userId, role: req.auth.role };
+}
+
+function registerMcpRoutes(expressApp, ctx, options = {}) {
   const handlerCtx = ctx || {};
-  const post = (req, res) => handleMcpPost(req, res, handlerCtx);
-  const get = (req, res) => handleMcpGet(req, res, handlerCtx);
+  const auth = !!(options && options.auth);
+  const post = (req, res) => handleMcpPost(req, res, handlerCtx, auth);
+  const get = (req, res) => handleMcpGet(req, res, handlerCtx, auth);
   const del = (req, res) => handleMcpDelete(req, res);
   expressApp.post('/mcp', post);
   expressApp.post('/mcp/', post);

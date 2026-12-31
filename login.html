@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>Sign in · Printventory</title>
+  <link rel="icon" href="logo.png">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #16161e;
+      --panel: #1f1f2b;
+      --panel-border: #2e2e40;
+      --text: #ffffff;
+      --muted: #9a9ab0;
+      --accent: #00d4ff;
+      --accent-ink: #04222b;
+      --danger: #ff6b6b;
+      --warn-bg: #3a2f12;
+      --warn-border: #8a6d1f;
+      --warn-text: #ffd479;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: 'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      background: radial-gradient(1200px 600px at 50% -10%, #1c2a3a 0%, var(--bg) 60%) fixed;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 12px;
+      padding: 32px 28px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 24px; }
+    .brand img { width: 40px; height: 40px; }
+    .brand h1 { font-size: 20px; margin: 0; font-weight: 600; }
+    .brand small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; margin-top: 2px; }
+    h2 { font-size: 16px; margin: 0 0 6px; }
+    p.lead { color: var(--muted); font-size: 13px; margin: 0 0 18px; line-height: 1.5; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 14px 0 6px; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      font-size: 15px;
+      color: var(--text);
+      background: #14141c;
+      border: 1px solid #34344a;
+      border-radius: 8px;
+      outline: none;
+    }
+    input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 212, 255, 0.15); }
+    input[autocomplete="one-time-code"] { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; text-transform: uppercase; }
+    button {
+      width: 100%;
+      margin-top: 20px;
+      padding: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--accent-ink);
+      background: var(--accent);
+      border: 0;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    .error { color: var(--danger); font-size: 13px; margin-top: 12px; min-height: 18px; }
+    .banner {
+      margin: 0 0 18px;
+      padding: 10px 12px;
+      font-size: 13px;
+      border-radius: 8px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+    }
+    .banner:empty { display: none; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 10px; line-height: 1.5; }
+    code { background: #14141c; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <img src="logo.png" alt="">
+      <div>
+        <h1>Printventory</h1>
+        <small>Server Mode</small>
+      </div>
+    </div>
+
+    <div id="banner" class="banner" role="status"></div>
+
+    <form id="login-form" autocomplete="on">
+      <h2>Sign in</h2>
+      <p class="lead">Use the account an administrator created for you.</p>
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required minlength="3" maxlength="32" autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <div id="login-error" class="error" role="alert"></div>
+      <button id="login-button" type="submit">Sign in</button>
+    </form>
+
+    <form id="setup-form" autocomplete="off" hidden>
+      <h2>Create the first admin account</h2>
+      <p class="lead">No account exists yet. Create the administrator account for this server.</p>
+      <label for="setup-username">Admin username</label>
+      <input id="setup-username" name="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required minlength="3" maxlength="32">
+      <label for="setup-password">Password</label>
+      <input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="200">
+      <label for="setup-code">Setup code</label>
+      <input id="setup-code" name="setupCode" type="text" autocomplete="one-time-code" required minlength="12" maxlength="20" placeholder="XXXX-XXXX-XXXX">
+      <p class="hint">For security, the setup code is printed in the server's log output. Run <code>docker logs printventory</code> or check the terminal where the server started.</p>
+      <div id="setup-error" class="error" role="alert"></div>
+      <button id="setup-button" type="submit">Create admin and sign in</button>
+    </form>
+  </main>
+
+  <script src="login.js"></script>
+</body>
+</html>
