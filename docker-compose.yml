@@ -2,6 +2,8 @@ version: '3.8'
 
 services:
   printventory:
+    # Docker Hub (upstream) image. The GitHub-owned build is published to GHCR instead:
+    #   image: ghcr.io/davidphillips2/printventory:latest
     image: printventory/printventory:latest
     build:
       context: .
