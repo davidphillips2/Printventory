@@ -9784,6 +9784,66 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 
   // Add scan directory button event listener
+  const ALL_STL_HOME = Symbol('all-stl-home');
+
+  /**
+   * Server Mode folder picker: lists the STL Home folders as one-click choices (plus "all" when
+   * there are several) and a free-text field for any other path on the server.
+   * Resolves to a path string, ALL_STL_HOME, or null when cancelled.
+   */
+  function pickServerScanFolder(knownFolders) {
+    return new Promise((resolve) => {
+      const dialog = document.getElementById('scan-folder-dialog');
+      if (!dialog) { resolve(null); return; }
+      const list = document.getElementById('scan-folder-list');
+      const input = document.getElementById('scan-folder-other');
+      const folders = [...new Set((knownFolders || []).map((f) => String(f || '').trim()).filter(Boolean))];
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (dialog.open) dialog.close();
+        resolve(value);
+      };
+
+      list.innerHTML = '';
+      if (folders.length > 1) {
+        const all = document.createElement('button');
+        all.type = 'button';
+        all.className = 'scan-folder-item scan-folder-item-all';
+        all.textContent = `All STL Home folders (${folders.length})`;
+        all.onclick = () => finish(ALL_STL_HOME);
+        list.appendChild(all);
+      }
+      folders.forEach((folder) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'scan-folder-item';
+        item.textContent = folder;
+        item.title = folder;
+        item.onclick = () => finish(folder);
+        list.appendChild(item);
+      });
+      if (!folders.length) {
+        const empty = document.createElement('p');
+        empty.className = 'setting-description';
+        empty.textContent = 'No STL Home folders are configured yet (Settings → STL Home). Enter a path below.';
+        list.appendChild(empty);
+      }
+
+      input.value = '';
+      dialog.oncancel = (e) => { e.preventDefault(); finish(null); };
+      document.getElementById('scan-folder-cancel').onclick = () => finish(null);
+      document.getElementById('scan-folder-form').onsubmit = (e) => {
+        e.preventDefault();
+        const value = input.value.trim();
+        if (value) finish(value);
+      };
+      dialog.showModal();
+      input.focus();
+    });
+  }
+
   document.getElementById('scan-directory-button')?.addEventListener('click', async () => {
     if (isScanning) return; // Prevent multiple scans
     
@@ -9801,16 +9861,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     let directoryPath;
     
     if (serverMode) {
-      // In server mode, prompt for UNC path via text input
-      // Pre-fill with STL Home if it's set
+      // Browsers cannot open a native folder picker; offer the server's known folders
+      // (STL Home) instead of making the user type the path every time.
       const stlHomes = await getStlHomeDirectories();
-      const defaultPath = stlHomes[0] || '';
-      const promptMessage = defaultPath 
-        ? `Enter UNC path to scan (e.g., \\\\server\\share\\path):\n\nCurrent STL Home: ${defaultPath}`
-        : 'Enter UNC path to scan (e.g., \\\\server\\share\\path):';
-      const uncPath = prompt(promptMessage, defaultPath);
-      if (!uncPath || uncPath.trim() === '') return;
-      directoryPath = [uncPath.trim()];
+      const choice = await pickServerScanFolder(stlHomes);
+      if (choice === null) return;
+      if (choice === ALL_STL_HOME) {
+        window.runScanSTLHome();
+        return;
+      }
+      directoryPath = [choice];
     } else {
       // Normal mode: use file dialog
       directoryPath = await window.electron.openFileDialog();

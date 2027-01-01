@@ -11,6 +11,7 @@ All notable changes contributed via pull request are documented in this file.
 - Files served over HTTP are restricted to the STL Home, library and inbox folders.
 - Viewer sessions no longer trigger admin-only actions: the menu bar is filtered per role, client-side thumbnail generation is skipped, and the manager dialogs hide create/detect controls.
 - Fixed: `/api/file/*` and `/api/download/*` rejected every POSIX absolute path on non-Windows hosts outside Docker.
+- Server Mode **Scan Directory** now opens a picker listing the STL Home folders (one click, or "all") instead of a browser prompt for the full path; another server path can still be typed.
 - New scripts: `npm run test:users`, `npm run test:auth`, `npm run test:permissions`.
 
 ## [3.0.3] - 2026-10-30

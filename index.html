@@ -1564,6 +1564,21 @@
         </div>
       </form>
     </dialog>
+    <dialog id="scan-folder-dialog" class="modal">
+      <form id="scan-folder-form" autocomplete="off">
+        <h3>Scan Folder</h3>
+        <p class="setting-description">Pick a folder the server already knows, or enter another path on the server.</p>
+        <div id="scan-folder-list" class="scan-folder-list"></div>
+        <div class="form-group">
+          <label for="scan-folder-other">Other folder path on the server</label>
+          <input type="text" id="scan-folder-other" placeholder="/mnt/models or \\\\nas\\share\\models" spellcheck="false" autocapitalize="off">
+        </div>
+        <div class="dialog-buttons">
+          <button type="submit" id="scan-folder-submit">Scan</button>
+          <button type="button" id="scan-folder-cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="send-logs-dialog" class="modal send-logs-dialog">
       <form id="send-logs-form">
         <h3>Send Logs</h3>

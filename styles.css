@@ -3346,6 +3346,33 @@ dialog:not([open]) {
   margin-top: 20px;
 }
 
+/* Server Mode scan folder picker */
+#scan-folder-dialog {
+  max-width: 560px;
+  width: min(92vw, 560px);
+}
+.scan-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0 16px;
+}
+.scan-folder-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.scan-folder-item-all {
+  font-family: inherit;
+  font-weight: 600;
+}
+
 #send-logs-dialog {
   max-width: 520px;
   width: min(92vw, 520px);
