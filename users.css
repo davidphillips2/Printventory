@@ -107,9 +107,14 @@
   font-size: 12px;
 }
 
-/* Account menu sits at the right edge of the server menu bar. */
+/* Account menu sits at the right edge of the server menu bar; open its dropdown leftward. */
 .server-menu-bar .server-menu-account {
   margin-left: auto;
+}
+
+.server-menu-bar .server-menu-account .server-menu-dropdown {
+  left: auto;
+  right: 0;
 }
 
 @media (max-width: 640px) {
