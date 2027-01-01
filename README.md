@@ -118,7 +118,7 @@ browser, WebSocket, HTTP route and MCP call is checked. Desktop mode has no logi
 **First run.** With no accounts yet, the server prints a one-time setup code in its log:
 
 ```
-[Auth] No admin account exists. Open http://<host>:5000/ and create the first admin with setup code XXXX-XXXX-XXXX
+[Auth] No admin account yet. Open the server in a browser and enter this setup code: XXXX-XXXX-XXXX
 ```
 
 Open the page, fill in the admin username/password and that code, and sign in. Alternatively seed the
